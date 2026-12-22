@@ -12,6 +12,8 @@
 #include <QFutureWatcher>
 #include <QHash>
 #include <QIODevice>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLinearGradient>
 #include <QObject>
 #include <QPointF>
@@ -69,6 +71,24 @@ Values readValues(const QString &path) {
                             : section + QLatin1Char('.') + match.captured(1);
     values.insert(key,
                   match.captured(2) + match.captured(3) + match.captured(4));
+  }
+  return values;
+}
+
+/// The Graph desktop's palette under the names Omarchy uses.
+Values readGraphPalette(const QString &path) {
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly))
+    return {};
+  const QJsonObject palette = QJsonDocument::fromJson(file.read(64 * 1024LL)).object();
+  Values values;
+  for (const auto &[theirs, ours] :
+       {std::pair{"paper", "background"}, std::pair{"ink", "foreground"},
+        std::pair{"accent", "accent"}, std::pair{"muted", "light_foreground"},
+        std::pair{"gold", "orange"}, std::pair{"line", "hyprland_inactive_border"}}) {
+    const QString color = palette.value(QLatin1String(theirs)).toString();
+    if (!color.isEmpty())
+      values.insert(QString::fromLatin1(ours), color);
   }
   return values;
 }
@@ -257,14 +277,20 @@ QString ChromeTheme::fileDialogStyleSheet() const {
 }
 
 QString chromeThemeDirectory() {
-  return QDir::home().filePath(
+  const QString omarchy = QDir::home().filePath(
       QStringLiteral(".local/state/omarchy/current/theme"));
+  // The Graph desktop keeps its palette elsewhere; see readGraphPalette().
+  const QString graph =
+      QDir::home().filePath(QStringLiteral(".config/graph-rice/current"));
+  return !QFileInfo::exists(omarchy) && QFileInfo::exists(graph) ? graph : omarchy;
 }
 
 ChromeTheme loadChromeTheme(const QString &directory) {
   const QDir root(directory);
   Values values = readValues(root.filePath(QStringLiteral("colors.toml")));
   values.insert(readValues(root.filePath(QStringLiteral("shell.toml"))));
+  if (values.isEmpty())
+    values = readGraphPalette(root.filePath(QStringLiteral("state.json")));
   ChromeTheme theme;
   const QColor background =
       color(values, QStringLiteral("popups.background"),
@@ -404,7 +430,8 @@ void ChromeThemeWatcher::reload() {
     const QDir root(directory);
     for (const auto &path :
          {directory, root.filePath(QStringLiteral("colors.toml")),
-          root.filePath(QStringLiteral("shell.toml"))}) {
+          root.filePath(QStringLiteral("shell.toml")),
+          root.filePath(QStringLiteral("state.json"))}) {
       if (QFileInfo::exists(path))
         result.paths.push_back(path);
     }

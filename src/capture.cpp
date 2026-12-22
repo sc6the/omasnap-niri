@@ -2,6 +2,7 @@
 #include <QTextLayout>
 #include <QTextOption>
 #include "capture.hpp"
+#include "niri.hpp"
 #include "pin-file.hpp"
 #include "pin-layout.hpp"
 #include "png.hpp"
@@ -1369,6 +1370,8 @@ void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
 
 bool probeFocusedMonitor(MonitorInfo &monitor, QString &error, int timeoutMs) {
   StartupTimingScope timing("hyprctl monitors + parse");
+  if (niri::active())
+    return parseMonitor(QJsonDocument(niri::monitors(timeoutMs)).toJson(), monitor, error);
   const ProcessResult monitors =
       runProcess(QStringLiteral("hyprctl"),
                  {QStringLiteral("monitors"), QStringLiteral("-j")}, {},
@@ -1402,7 +1405,7 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
       clients.waitForFinished(1000);
     }
   });
-  if (includeWindows) {
+  if (includeWindows && !niri::active()) {
     clients.setProcessChannelMode(QProcess::SeparateChannels);
     clients.start(QStringLiteral("hyprctl"),
                   {QStringLiteral("clients"), QStringLiteral("-j")});
@@ -1427,7 +1430,10 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
 
   capture.previewSize = geometry.size();
 
-  if (includeWindows) {
+  if (includeWindows && niri::active()) {
+    capture.windows = niri::windowTargets(monitor, capture.source);
+    startupTimingMark("niri windows located");
+  } else if (includeWindows) {
     if (!clients.waitForFinished(10000)) {
       clients.kill();
       clients.waitForFinished(1000);
@@ -2815,6 +2821,37 @@ std::function<QString(const QString &)> omarchyText() {
 
 } // namespace
 
+/// Without Omarchy's helper, notify-send shows the same toast. It has to stay
+/// alive to report a click, so a detached shell waits and starts the editor.
+/// Every value is a positional argument; none is parsed as shell code.
+static void sendDesktopNotification(const QString &message, const QString &imagePath,
+                                    const QString &recentId, bool toast) {
+  const QString script = QStringLiteral(
+      "message=$1; image=$2; recent=$3; omasnap=$4; toast=$5\n"
+      "if [ -z \"$image\" ]; then\n"
+      "  exec notify-send -a omasnap -t 4500 -- \"$message\"\n"
+      "fi\n"
+      "if [ -n \"$toast\" ]; then\n"
+      "  choice=$(notify-send -a omasnap -t 7000 -i \"$image\" "
+      "-A default=Edit -A open=Open -- \"$message\" \"${image##*/}\")\n"
+      "else\n"
+      "  choice=$(notify-send -a omasnap -t 4500 -i \"$image\" "
+      "-A default=Edit -- \"$message\" 'Click to edit')\n"
+      "fi\n"
+      "case $choice in\n"
+      "  open) exec xdg-open \"$image\" ;;\n"
+      "  default) if [ -n \"$recent\" ]; then "
+      "exec \"$omasnap\" --recent \"$recent\" \"$image\"; fi\n"
+      "    exec \"$omasnap\" \"$image\" ;;\n"
+      "esac\n");
+  if (!QProcess::startDetached(QStringLiteral("sh"),
+                               {QStringLiteral("-c"), script, QStringLiteral("omasnap-notify"),
+                                message, imagePath, recentId,
+                                QCoreApplication::applicationFilePath(),
+                                toast ? QStringLiteral("1") : QString()}))
+    qWarning("Could not start notify-send");
+}
+
 QStringList captureNotificationArguments(
     const QString &message, const QString &imagePath, const QString &recentId,
     bool actions, const std::function<QString(const QString &)> &text) {
@@ -2873,6 +2910,10 @@ void sendCaptureNotification(
     const std::function<bool(const QString &, const QStringList &)> &launcher) {
   const QString program = QStringLiteral("omarchy-notification-send");
   const bool toast = notifySavedCaptures() && !imagePath.isEmpty();
+  if (!launcher && QStandardPaths::findExecutable(program).isEmpty()) {
+    sendDesktopNotification(message, imagePath, recentId, toast);
+    return;
+  }
   const QStringList arguments = captureNotificationArguments(
       message, imagePath, recentId, toast,
       toast ? omarchyText() : std::function<QString(const QString &)>{});

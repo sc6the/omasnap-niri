@@ -1,4 +1,5 @@
 /** @fileoverview Nonblocking Save As for overlay and windowed editors. */
+#include "niri.hpp"
 #include "editor.hpp"
 #include "capture.hpp"
 #include "overlay-chrome.hpp"
@@ -25,6 +26,8 @@
 
 namespace {
 void prepareSaveAsWindow() {
+  if (niri::active())
+    return; // Floated after it maps, below.
   // The overlay has no xdg-shell parent for its chooser. Without a rule,
   // Hyprland tiles the independent dialog and rearranges the user's windows.
   // Register before mapping, on the same worker that prepares the filename.
@@ -164,6 +167,12 @@ void CaptureEditor::showSaveAsDialog(const QString &suggested) {
     hide();
   }
   dialog->open();
+  if (niri::active()) {
+    static_cast<void>(QtConcurrent::run([title = dialog->windowTitle(),
+                                          size = dialog->size()] {
+      niri::floatOwnWindow(title, size);
+    }));
+  }
 }
 
 void CaptureEditor::saveAsToPath(const QString &path) {

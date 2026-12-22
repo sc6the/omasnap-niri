@@ -10,6 +10,7 @@
 #include "clipboard-smoke.hpp"
 #include "png-smoke.hpp"
 #include "chrome-theme-smoke.hpp"
+#include "niri-smoke.hpp"
 #include "cut-mapping-smoke.hpp"
 #include "cut-smoke.hpp"
 #include "editor.hpp"
@@ -12625,6 +12626,7 @@ int main(int argc, char **argv) {
   if (!heldLockPath.isEmpty())
     return runInstanceLockHolder(heldLockPath);
 
+  qunsetenv("NIRI_SOCKET"); // The suite fakes hyprctl, also on a niri desktop.
   qputenv("QT_QPA_PLATFORMTHEME", "generic"); // as main() does
   QApplication application(argc, argv);
   QCommandLineParser parser;
@@ -14392,6 +14394,10 @@ int main(int argc, char **argv) {
   if (!runInstanceLockReusedPidSmoke(instanceError)) {
     qWarning().noquote() << instanceError;
     return 233;
+  }
+  if (!runNiriSmoke(snapshotError)) {
+    qCritical().noquote() << snapshotError;
+    return EXIT_FAILURE;
   }
   if (!runChromeThemeSmoke(outputRoot, snapshotError)) {
     qWarning().noquote() << snapshotError;

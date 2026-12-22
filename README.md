@@ -117,6 +117,23 @@ Omarchy installs Omasnap as a package, built by `pkgbuilds/omasnap` in [omacom/o
 
 Pinned-window placement uses the Lua dispatcher on Omarchy’s Hyprland.
 
+### niri
+
+This fork also runs on niri (tested on 26.04); Hyprland behaviour is unchanged.
+Capture uses wlr-screencopy, and `src/niri.cpp` answers in hyprctl's JSON shapes.
+
+- niri does not report where tiled windows are, so their positions are found by
+  matching their known sizes against the captured frame. If nothing matches,
+  only floating windows are selectable.
+- Pins are layer surfaces, visible on every workspace. Drag them with the left
+  button; a compositor modifier drag does not apply to them.
+- Without `omarchy-notification-send`, notifications go through `notify-send`.
+
+```kdl
+binds { Mod+Shift+S repeat=false { spawn "omasnap"; } }
+window-rule { match app-id="^omasnap$"; open-floating true; }
+```
+
 ### Hyprland binding
 
 Paste this into a Lua config loaded after `require("default.hypr.omarchy")`:

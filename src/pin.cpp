@@ -8,6 +8,7 @@
 #include "chrome-theme.hpp"
 #include "card-stack.hpp"
 #include "capture.hpp"
+#include "niri.hpp"
 #include "pin-file.hpp"
 #include "pin-expiry.hpp"
 #include "pin-layout.hpp"
@@ -15,6 +16,8 @@
 #include "overlay-chrome.hpp"
 #include "overlay-dismissal.hpp"
 #include "startup-timing.hpp"
+
+#include <LayerShellQt/Window>
 
 #include <QApplication>
 #include <QBuffer>
@@ -36,6 +39,7 @@
 #include <QPainterPath>
 #include <QPainter>
 #include <QPixmap>
+#include <QPointer>
 #include <QProcess>
 #include <QScreen>
 #include <QSocketNotifier>
@@ -57,6 +61,7 @@
 #include <Qt>
 
 #include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <unistd.h>
@@ -67,6 +72,7 @@
 #include <optional>
 #include <functional>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -214,6 +220,8 @@ struct CompositorMonitor {
 };
 
 QJsonArray compositorMonitors() {
+  if (niri::active())
+    return niri::monitors();
   return QJsonDocument::fromJson(
       runForOutput(QStringLiteral("hyprctl"),
                    {QStringLiteral("-j"), QStringLiteral("monitors")}).toUtf8()).array();
@@ -241,7 +249,35 @@ struct CompositorPin {
   bool floating = false;
   bool pinned = false;
   bool free = false;
+  /// niri only: stacking order, and a count of the moves asked of the pin.
+  int order = 0;
+  int moves = 0;
 };
+
+// niri has no window that stays on every workspace, so there each pin is a
+// layer surface. The compositor lists no geometry for those: the pins keep
+// their own list in the shared placement state, and each process puts its
+// surface wherever the list says. Entries of dead processes are dropped.
+QVector<CompositorPin> layerPins(const QJsonObject &entries) {
+  QVector<CompositorPin> pins;
+  for (auto it = entries.constBegin(); it != entries.constEnd(); ++it) {
+    const QJsonObject entry = it.value().toObject();
+    const auto pid = static_cast<pid_t>(entry.value(QStringLiteral("pid")).toInt());
+    if (pid <= 0 || (::kill(pid, 0) != 0 && errno == ESRCH))
+      continue;
+    CompositorPin pin;
+    pin.title = it.key();
+    pin.address = QString::number(pid);
+    pin.rect = {entry.value(QStringLiteral("x")).toInt(), entry.value(QStringLiteral("y")).toInt(),
+                entry.value(QStringLiteral("w")).toInt(), entry.value(QStringLiteral("h")).toInt()};
+    pin.floating = true;
+    pin.pinned = true;
+    pin.order = entry.value(QStringLiteral("order")).toInt();
+    pin.moves = entry.value(QStringLiteral("moves")).toInt();
+    pins.push_back(pin);
+  }
+  return pins;
+}
 
 QVector<CompositorPin> compositorPinRects() {
   QVector<CompositorPin> pins;
@@ -281,7 +317,9 @@ public:
     if (file.open(QIODevice::ReadOnly))
       state_ = QJsonDocument::fromJson(file.readAll()).object();
     targets_ = state_.value(QStringLiteral("targets")).toObject();
-    pins = compositorPinRects();
+    pins = niri::active()
+               ? layerPins(state_.value(QStringLiteral("layers")).toObject())
+               : compositorPinRects();
     const QJsonObject free = state_.value(QStringLiteral("free")).toObject();
     QJsonObject liveFree;
     for (CompositorPin &pin : pins) {
@@ -371,12 +409,47 @@ public:
     targets_.remove(title);
     save();
   }
+  /// niri only: lists this process's pin in front of the others.
+  void enlist(const QString &title, const QRect &rect) {
+    if (std::any_of(pins.cbegin(), pins.cend(),
+                    [&](const CompositorPin &pin) { return pin.title == title; }))
+      return;
+    CompositorPin pin;
+    pin.title = title;
+    pin.address = QString::number(QCoreApplication::applicationPid());
+    pin.rect = rect;
+    pin.floating = true;
+    pin.pinned = true;
+    pin.order = frontOrder() + 1;
+    pins.push_back(pin);
+    save();
+  }
+  /// niri only: records where the user has dragged this process's pin.
+  void report(const QString &title, const QRect &rect) {
+    for (CompositorPin &pin : pins) {
+      if (pin.title != title || pin.rect == rect)
+        continue;
+      pin.rect = rect;
+      save();
+    }
+  }
+  /// niri only: takes a closing pin off the list.
+  void delist(const QString &title) {
+    pins.removeIf([&](const CompositorPin &pin) { return pin.title == title; });
+    save();
+  }
   bool move(const QString &title, const QRect &rect) {
     const auto pin = std::find_if(pins.begin(), pins.end(), [&](const CompositorPin &p) {
       return p.title == title;
     });
     if (pin == pins.end())
       return false;
+    if (niri::active()) {
+      // The owner watches the list and slides its surface over.
+      pin->rect = rect;
+      ++pin->moves;
+      return save();
+    }
     targets_.insert(title, QJsonObject{{QStringLiteral("x"), rect.x()},
                                       {QStringLiteral("y"), rect.y()},
                                       {QStringLiteral("w"), rect.width()},
@@ -459,6 +532,25 @@ public:
     }
     // Hover focus can raise any exposed card. Restore the deck from back
     // to front without transferring keyboard focus when it folds.
+    if (!expanded && changed && niri::active()) {
+      // A layer surface rises only by being mapped again, which blinks, so
+      // raise just the cards that are not already above the ones behind.
+      int behind = INT_MIN;
+      bool raised = false;
+      for (auto card = layout.crbegin(); card != layout.crend(); ++card) {
+        const auto pin = std::find_if(pins.begin(), pins.end(), [&](const CompositorPin &p) {
+          return p.title == card->first;
+        });
+        if (pin == pins.end())
+          continue;
+        if (pin->order <= behind) {
+          pin->order = frontOrder() + 1;
+          raised = true;
+        }
+        behind = pin->order;
+      }
+      return !raised || save();
+    }
     if (!expanded && changed) {
       for (auto card = layout.crbegin(); card != layout.crend(); ++card) {
         const auto pin = std::find_if(pins.cbegin(), pins.cend(), [&](const CompositorPin &p) {
@@ -481,12 +573,30 @@ public:
       if (!next || pin.rect.bottom() > next->rect.bottom())
         next = &pin;
     }
-    if (next)
+    if (next && !niri::active())
       hyprDispatch(pinFocusDispatch(next->address));
   }
   QVector<CompositorPin> pins;
 private:
+  [[nodiscard]] int frontOrder() const {
+    int front = 0;
+    for (const CompositorPin &pin : pins)
+      front = std::max(front, pin.order);
+    return front;
+  }
   bool save() {
+    if (niri::active()) {
+      QJsonObject layers;
+      for (const CompositorPin &pin : pins)
+        layers.insert(pin.title, QJsonObject{{QStringLiteral("x"), pin.rect.x()},
+                                             {QStringLiteral("y"), pin.rect.y()},
+                                             {QStringLiteral("w"), pin.rect.width()},
+                                             {QStringLiteral("h"), pin.rect.height()},
+                                             {QStringLiteral("pid"), pin.address.toInt()},
+                                             {QStringLiteral("order"), pin.order},
+                                             {QStringLiteral("moves"), pin.moves}});
+      state_.insert(QStringLiteral("layers"), layers);
+    }
     QSaveFile file(QDir(root_).filePath(QStringLiteral("pin-targets.json")));
     state_.insert(QStringLiteral("targets"), targets_);
     const QByteArray data = QJsonDocument(state_).toJson(QJsonDocument::Compact);
@@ -527,8 +637,11 @@ struct StackSnapshot {
 
 // Exactly one hovered pin owns the short-lived fan watch. Ownership moves
 // with the pointer; crossing the gaps keeps the fan open. No idle polling.
+// `hovered` is whether the pointer is on this pin. niri does not report the
+// pointer's position, but the pin under it always takes the watch over, so
+// the owner losing the pointer means no pin has it.
 StackSnapshot watchPinStack(const QString &title, const QRect &screen,
-                            bool opening, bool mayClose) {
+                            bool opening, bool mayClose, bool hovered) {
   PinPlacement placement;
   if (!placement.ready())
     return {screen, {}, true};
@@ -551,6 +664,14 @@ StackSnapshot watchPinStack(const QString &title, const QRect &screen,
       return {screen, placement.pins, true};
   } else if (placement.hoverOwner() != title) {
     return {};
+  }
+
+  if (niri::active()) {
+    if (!hovered && mayClose && placement.arrange(screen, false)) {
+      placement.setHover({});
+      return {screen, placement.pins};
+    }
+    return {screen, placement.pins, true, !hovered};
   }
 
   const QJsonObject cursor = QJsonDocument::fromJson(
@@ -576,6 +697,7 @@ StackSnapshot watchPinStack(const QString &title, const QRect &screen,
 struct PinStackState {
   qreal tilt = 0.0;
   bool interacting = false;
+  std::optional<CompositorPin> layer = std::nullopt; ///< niri only: this pin's entry.
 };
 
 struct PinPreview {
@@ -594,6 +716,10 @@ public:
         path_(std::move(path)), snapshotFile_(path_) {
     setWindowTitle(pinTitle());
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
+    slide_.setDuration(180);
+    slide_.setEasingCurve(QEasingCurve::OutCubic);
+    connect(&slide_, &QVariantAnimation::valueChanged, this,
+            [this](const QVariant &value) { placeLayer(value.toPoint()); });
     setAttribute(Qt::WA_ShowWithoutActivating);
     setAttribute(Qt::WA_TranslucentBackground);
     // Fixed, not merely sized: min equal to max is the hint a compositor
@@ -640,6 +766,8 @@ public:
         setTilt(hovered_ || dragWatchTimer_.isActive() ? 0.0 : state.tilt);
         stackInteracting_ = state.interacting;
         updateExpiryPause();
+        if (state.layer)
+          followLayerEntry(*state.layer);
       }
       if (stackStateReloadPending_)
         reloadStackState();
@@ -706,6 +834,12 @@ public:
   void setPlacementSnapshot(const QRect &screen, const QVector<CompositorPin> &pins) {
     dragScreen_ = screen;
     cachedPins_ = pins;
+    if (niri::active()) {
+      for (const CompositorPin &pin : pins) {
+        if (pin.title == windowTitle())
+          mapLayer(pin);
+      }
+    }
     if (hovered_)
       openStack();
     reloadStackState();
@@ -730,8 +864,9 @@ public:
                           stackOutside_.elapsed() >= kStackCloseMs;
     stackGeneration_ = snapGeneration_;
     stackWatcher_.setFuture(QtConcurrent::run(&pinPool(),
-        [title = windowTitle(), screen = dragScreen_, opening, mayClose] {
-      return watchPinStack(title, screen, opening, mayClose);
+        [title = windowTitle(), screen = dragScreen_, opening, mayClose,
+         hovered = hovered_] {
+      return watchPinStack(title, screen, opening, mayClose, hovered);
     }));
   }
 
@@ -819,8 +954,11 @@ public:
     // position may still be clipped on another output; the saved work area
     // identifies the actual starting monitor and lets us refresh its bar.
     const QPoint origin = dragOriginScreen_.center();
-    watcher->setFuture(QtConcurrent::run(&pinPool(), [title, origin]() -> Snapshot {
-      const PinPlacement placement;
+    const QRect own = niri::active() ? ownCompositorRect() : QRect();
+    watcher->setFuture(QtConcurrent::run(&pinPool(), [title, origin, own]() -> Snapshot {
+      PinPlacement placement;
+      if (!own.isNull() && placement.ready())
+        placement.report(title, own);
       const auto pins = placement.pins;
       for (const CompositorPin &pin : pins) {
         if (pin.title == title) {
@@ -840,7 +978,8 @@ public:
 protected:
   void showEvent(QShowEvent *event) override {
     QWidget::showEvent(event);
-    expiry_.start();
+    if (!std::exchange(shownOnce_, true)) // Raising a layer pin shows it again.
+      expiry_.start();
   }
 
   void resizeEvent(QResizeEvent *event) override {
@@ -972,11 +1111,27 @@ protected:
         reopenInEditor();
         return;
       }
-      if (QWindow *handle = windowHandle())
+      if (niri::active()) {
+        slide_.stop();
+        layerDragging_ = true;
+        layerDragPress_ = position;
+        layerDragOrigin_ = layerPosition_;
+      } else if (QWindow *handle = windowHandle()) {
         handle->startSystemMove();
+      }
       beginDragWatch();
       event->accept();
     }
+  }
+
+  void mouseReleaseEvent(QMouseEvent *event) override {
+    if (event->button() == Qt::LeftButton && std::exchange(layerDragging_, false)) {
+      if (dragWatchTimer_.isActive())
+        finishDrag();
+      event->accept();
+      return;
+    }
+    QWidget::mouseReleaseEvent(event);
   }
 
   // startSystemMove hands the drag to the compositor and this side never
@@ -1011,7 +1166,10 @@ protected:
     dragStablePolls_ = 0;
     spreadActive_ = false;
     snapSpot_ = {};
-    openButtonWatch();
+    if (niri::active())
+      dragButtonDown_ = true; // The release arrives as an ordinary event.
+    else
+      openButtonWatch();
     dragWatchTimer_.start();
     updateExpiryPause();
   }
@@ -1024,9 +1182,9 @@ protected:
       finishDrag();
       return;
     }
-    const bool clickTimeout = !dragMoved_ && dragPolls_ >= 12 &&
+    const bool clickTimeout = !dragMoved_ && dragPolls_ >= 12 && !layerDragging_ &&
                               (!compositorDrag_ || !hovered_ || !superHeld);
-    if (rect.isNull() || clickTimeout || dragPolls_ >= 750) {
+    if (rect.isNull() || clickTimeout || (dragPolls_ >= 750 && !layerDragging_)) {
       dragWatchTimer_.stop();
       closeButtonWatch();
       if (spreadActive_)
@@ -1122,7 +1280,7 @@ protected:
   // Holding the pin still mid-drag stays a drag for as long as the button
   // is down.
   void pointerWokeDuringWatch() {
-    if (!dragWatchTimer_.isActive())
+    if (!dragWatchTimer_.isActive() || niri::active())
       return;
     // Unlike an XDG move, a compositor keybind can keep delivering motion
     // throughout its drag. Those events are not a release.
@@ -1135,7 +1293,7 @@ protected:
   void watchCompositorDrag(Qt::KeyboardModifiers modifiers) {
     // Super+mouse is consumed by Hyprland, so arm the same geometry watch
     // when Super reaches a hovered pin, including entering with it held.
-    if (hovered_ && modifiers.testFlag(Qt::MetaModifier))
+    if (hovered_ && modifiers.testFlag(Qt::MetaModifier) && !niri::active())
       beginDragWatch(true);
   }
 
@@ -1254,7 +1412,108 @@ protected:
     snapSpot_ = plan.spot.translated(dragScreen_.topLeft());
   }
 
+  // Everything below, up to ownCompositorRect(), is how a pin exists on niri:
+  // a layer surface whose margins are its position in the usable area.
+
+  void mapLayer(const CompositorPin &pin) {
+    if (layer_)
+      return;
+    layerOrder_ = pin.order;
+    layerMoves_ = pin.moves;
+    layerPosition_ = pin.rect.topLeft();
+    winId();
+    QWindow *handle = windowHandle();
+    layer_ = handle ? LayerShellQt::Window::get(handle) : nullptr;
+    if (!layer_) {
+      qWarning("omasnap: could not create the pin layer surface");
+      QApplication::exit(1);
+      return;
+    }
+    layer_->setScope(QStringLiteral("omasnap-pin"));
+    layer_->setLayer(LayerShellQt::Window::LayerTop);
+    LayerShellQt::Window::Anchors anchors;
+    anchors.setFlag(LayerShellQt::Window::AnchorTop);
+    anchors.setFlag(LayerShellQt::Window::AnchorLeft);
+    layer_->setAnchors(anchors);
+    layer_->setExclusiveZone(0);
+    layer_->setActivateOnShow(false);
+    layer_->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+    layerScreen_ = screenAt(pin.rect.center());
+    setScreen(layerScreen_);
+    layer_->setScreen(layerScreen_);
+    placeLayer(layerPosition_);
+    show();
+    updateCardMask();
+  }
+
+  static QScreen *screenAt(const QPoint &point) {
+    for (QScreen *candidate : QGuiApplication::screens()) {
+      if (candidate->geometry().contains(point))
+        return candidate;
+    }
+    return QGuiApplication::primaryScreen();
+  }
+
+  void placeLayer(const QPoint &position) {
+    layerPosition_ = position;
+    if (!layer_ || !layerScreen_)
+      return;
+    const QPoint offset = position - layerScreen_->geometry().topLeft();
+    layer_->setMargins(QMargins(offset.x(), offset.y(), 0, 0));
+    update(); // Margins take effect with the next commit.
+  }
+
+  void remapLayer() {
+    hide();
+    show();
+    updateCardMask();
+  }
+
+  /// Follows moves and raises that any pin's process asked of this one.
+  void followLayerEntry(const CompositorPin &pin) {
+    if (!layer_)
+      return;
+    const bool moved = std::exchange(layerMoves_, pin.moves) != pin.moves;
+    const bool raised = std::exchange(layerOrder_, pin.order) != pin.order;
+    if (layerDragging_)
+      return;
+    QScreen *target = moved ? screenAt(pin.rect.center()) : layerScreen_.data();
+    if (target && target != layerScreen_) {
+      // A layer surface belongs to one output; crossing over means a new one.
+      slide_.stop();
+      layerScreen_ = target;
+      setScreen(target);
+      layer_->setScreen(target);
+      placeLayer(pin.rect.topLeft());
+      remapLayer();
+      return;
+    }
+    if (moved && pin.rect.topLeft() != layerPosition_) {
+      slide_.stop();
+      slide_.setStartValue(layerPosition_);
+      slide_.setEndValue(pin.rect.topLeft());
+      slide_.start();
+    }
+    if (raised)
+      remapLayer();
+  }
+
+  /// Pin shortcuts work while the pointer is on the pin, as with Hyprland's
+  /// focus following the mouse. Only real motion takes the keyboard, so a
+  /// preview appearing under a resting pointer never steals typing.
+  void setLayerKeyboard(bool wanted) {
+    if (!layer_ || layerKeyboard_ == wanted)
+      return;
+    layerKeyboard_ = wanted;
+    layer_->setKeyboardInteractivity(
+        wanted ? LayerShellQt::Window::KeyboardInteractivityExclusive
+               : LayerShellQt::Window::KeyboardInteractivityNone);
+    update();
+  }
+
   [[nodiscard]] QRect ownCompositorRect() const {
+    if (niri::active())
+      return layer_ ? QRect(layerPosition_, size()) : QRect();
     for (const CompositorPin &pin : cachedPins_) {
       if (pin.title == windowTitle())
         return pin.rect;
@@ -1380,6 +1639,16 @@ protected:
   }
 
   void mouseMoveEvent(QMouseEvent *event) override {
+    if (layerDragging_) {
+      // niri reports positions relative to where the surface was when the
+      // button went down, however far it has moved since.
+      const QPoint delta = (event->position() - layerDragPress_).toPoint();
+      if (dragMoved_ || delta.manhattanLength() >= QApplication::startDragDistance())
+        placeLayer(layerDragOrigin_ + delta);
+      recordDragMovement(ownCompositorRect());
+      return;
+    }
+    setLayerKeyboard(true);
     pointerWokeDuringWatch();
     watchCompositorDrag(event->modifiers());
     const int control = controlRectAt(event->position());
@@ -1537,6 +1806,8 @@ protected:
       placement.endDrag(title);
       if (placement.hoverOwner() == title)
         placement.setHover({});
+      if (niri::active())
+        placement.delist(title);
       placement.release(title);
       placement.arrange(screen, !placement.hoverOwner().isEmpty() &&
                                  placement.hoverScreen() == screen, title);
@@ -1560,6 +1831,7 @@ protected:
 
   void leaveEvent(QEvent *) override {
     hovered_ = false;
+    setLayerKeyboard(false);
     updateExpiryPause();
     hoveredControl_ = -1;
     setCursor(Qt::ArrowCursor);
@@ -1639,7 +1911,16 @@ private:
       const bool free = state.value(QStringLiteral("free")).toObject().value(title).toBool();
       const bool interacting = !state.value(QStringLiteral("drag")).toString().isEmpty() ||
           (!free && sameScreen && !state.value(QStringLiteral("hover")).toString().isEmpty());
-      return {state.value(QStringLiteral("tilts")).toObject().value(title).toDouble(), interacting};
+      PinStackState result{state.value(QStringLiteral("tilts")).toObject().value(title).toDouble(),
+                           interacting};
+      if (niri::active()) {
+        for (const CompositorPin &pin :
+             layerPins(state.value(QStringLiteral("layers")).toObject())) {
+          if (pin.title == title)
+            result.layer = pin;
+        }
+      }
+      return result;
     }));
   }
 
@@ -1676,6 +1957,17 @@ private:
     return -1;
   }
 
+  QPointer<LayerShellQt::Window> layer_;
+  QPointer<QScreen> layerScreen_;
+  QVariantAnimation slide_;
+  QPoint layerPosition_;
+  int layerOrder_ = 0;
+  int layerMoves_ = 0;
+  bool layerKeyboard_ = false;
+  bool layerDragging_ = false;
+  QPointF layerDragPress_;
+  QPoint layerDragOrigin_;
+  bool shownOnce_ = false;
   QImage image_;
   bool painted_ = false;
   PinExpiry expiry_;
@@ -1736,6 +2028,66 @@ private:
   int hoveredControl_ = -1;
 };
 
+/// Measures every output's usable area, which niri does not report: a hidden
+/// layer surface stretched to all four edges is given exactly that size.
+class WorkAreaProbe final : public QObject {
+public:
+  WorkAreaProbe(QObject *parent, std::function<void()> done)
+      : QObject(parent), done_(std::move(done)) {
+    for (QScreen *screen : QGuiApplication::screens()) {
+      auto surface = std::make_unique<QWidget>();
+      surface->setWindowFlags(Qt::Window | Qt::FramelessWindowHint |
+                              Qt::WindowTransparentForInput);
+      surface->setAttribute(Qt::WA_TranslucentBackground);
+      surface->setAttribute(Qt::WA_ShowWithoutActivating);
+      surface->setAttribute(Qt::WA_QuitOnClose, false);
+      surface->setScreen(screen);
+      surface->winId();
+      auto *layer = LayerShellQt::Window::get(surface->windowHandle());
+      if (!layer)
+        continue;
+      LayerShellQt::Window::Anchors anchors;
+      anchors.setFlag(LayerShellQt::Window::AnchorTop);
+      anchors.setFlag(LayerShellQt::Window::AnchorBottom);
+      anchors.setFlag(LayerShellQt::Window::AnchorLeft);
+      anchors.setFlag(LayerShellQt::Window::AnchorRight);
+      layer->setAnchors(anchors);
+      layer->setExclusiveZone(0);
+      layer->setLayer(LayerShellQt::Window::LayerBackground);
+      layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+      layer->setActivateOnShow(false);
+      layer->setScope(QStringLiteral("omasnap-probe"));
+      layer->setScreen(screen);
+      surface->show();
+      surfaces_.push_back({screen->name(), std::move(surface)});
+    }
+    connect(&poll_, &QTimer::timeout, this, [this] { check(); });
+    poll_.start(10);
+  }
+
+private:
+  void check() {
+    const bool ready = std::ranges::all_of(surfaces_, [](const auto &entry) {
+      return entry.second->windowHandle() && entry.second->windowHandle()->isExposed();
+    });
+    if (!ready && ++attempts_ < 50)
+      return;
+    poll_.stop();
+    for (const auto &[name, surface] : surfaces_) {
+      if (surface->windowHandle() && surface->windowHandle()->isExposed())
+        niri::setWorkAreaSize(name, surface->size());
+    }
+    surfaces_.clear();
+    deleteLater();
+    done_();
+  }
+
+  std::function<void()> done_;
+  std::vector<std::pair<QString, std::unique_ptr<QWidget>>> surfaces_;
+  QTimer poll_;
+  int attempts_ = 0;
+};
+
 } // namespace
 
 int runPinnedCapture(const QString &path, PinLifetime lifetime) {
@@ -1786,6 +2138,8 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
       PinPlacement placement;
       if (!placement.ready() || screen.isEmpty())
         return {};
+      if (niri::active())
+        placement.enlist(title, QRect(screen.topLeft(), frame));
       auto own = std::find_if(placement.pins.begin(), placement.pins.end(),
                               [&](const CompositorPin &pin) { return pin.title == title; });
       if (own == placement.pins.end())
@@ -1794,7 +2148,7 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
         return {};
       if (!own->pinned && !hyprDispatch(pinPinDispatch(own->address)))
         return {};
-      if (!preservePinFrame(own->address))
+      if (!niri::active() && !preservePinFrame(own->address))
         return {};
       // A new capture is the front of the idle deck. Keep an already-open
       // fan exposed, and never rearrange pins during somebody else's drag.
@@ -1864,7 +2218,17 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
       return compositorMonitor(compositorMonitors());
     }));
   });
-  rules->setFuture(QtConcurrent::run(&pinPool(), applyRules));
+  if (niri::active()) {
+    // Mapped by setPlacementSnapshot(), once there is a place to map it at.
+    rules->deleteLater();
+    new WorkAreaProbe(&window, [monitor] {
+      monitor->setFuture(QtConcurrent::run(&pinPool(), [] {
+        return compositorMonitor(compositorMonitors());
+      }));
+    });
+  } else {
+    rules->setFuture(QtConcurrent::run(&pinPool(), applyRules));
+  }
   const int code = QApplication::exec();
   pinPool().waitForDone();
   return code;

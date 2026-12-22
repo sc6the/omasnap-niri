@@ -1,6 +1,7 @@
 #include <QFutureWatcher>
 #include <QtConcurrent/QtConcurrentRun>
 #include "capture.hpp"
+#include "niri.hpp"
 #include "chrome-theme.hpp"
 #include "cli-path.hpp"
 #include "editor.hpp"
@@ -487,6 +488,12 @@ int main(int argc, char **argv) {
       editor.setFocus(Qt::ActiveWindowFocusReason);
       if (!floatingWindow)
         return;
+      if (niri::active()) {
+        static_cast<void>(QtConcurrent::run([title = editor.windowTitle(), naturalSize] {
+          niri::floatOwnWindow(title, naturalSize);
+        }));
+        return;
+      }
       auto *settle = new QTimer(&editor);
       settle->setInterval(50);
       settle->setSingleShot(true);
@@ -538,6 +545,8 @@ int main(int argc, char **argv) {
       settle->start();
     });
     rules->setFuture(QtConcurrent::run([floatingWindow] {
+      if (niri::active())
+        return; // niri takes no rules at run time; the window is moved once mapped.
       hyprctlOutput({QStringLiteral("eval"), editorFloatRuleScript(floatingWindow)});
       hyprctlOutput({QStringLiteral("eval"),
                      QStringLiteral("hl.window_rule({ name = \"omasnap-editor-opaque\", "
